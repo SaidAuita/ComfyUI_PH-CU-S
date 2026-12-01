@@ -1,4 +1,5 @@
 import os
+import json
 import random
 import time
 import hashlib
@@ -18,7 +19,7 @@ from nodes import SaveImage
 PLUGIN_ROOT  = Path(os.path.dirname(os.path.abspath(__file__)))
 EXCHANGE_DIR = PLUGIN_ROOT / "exchange"
 
-__version__ = "3.65.99"
+__version__ = "3.66.00"
 print(f"[PH-CU-S] Custom node version {__version__} loaded.")
 
 
@@ -56,6 +57,74 @@ def _read_text(path: Path, fallback: str = "") -> str:
         return path.read_text(encoding="utf-8").strip()
     except OSError:
         return fallback
+
+
+def _read_exchange_params(client_id: str = "") -> tuple[dict, str]:
+    """Reads universal programmable parameters from params[_client_id].json in EXCHANGE_DIR."""
+    suffix = f"_{client_id}" if client_id else ""
+    p = EXCHANGE_DIR / f"params{suffix}.json"
+    if not p.exists() and client_id:
+        p = EXCHANGE_DIR / "params.json"
+    try:
+        raw = p.read_text(encoding="utf-8").strip()
+        if not raw:
+            return {}, "{}"
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed, raw
+        return {}, "{}"
+    except Exception:
+        return {}, "{}"
+
+
+def _coerce_param_value(val, value_type: str = "auto"):
+    """Converts a dynamic parameter value to the target Python type for ComfyUI sockets."""
+    vt = (value_type or "auto").strip().lower()
+    if vt == "string":
+        return "" if val is None else str(val)
+    if vt == "int":
+        if isinstance(val, bool):
+            return int(val)
+        try:
+            return int(float(val))
+        except (TypeError, ValueError):
+            return 0
+    if vt == "float":
+        if isinstance(val, bool):
+            return float(int(val))
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return 0.0
+    if vt == "bool":
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return val != 0
+        s = str(val).strip().lower()
+        return s in ("1", "true", "yes", "on")
+
+    # auto
+    if isinstance(val, (bool, int, float)):
+        return val
+    s = "" if val is None else str(val).strip()
+    low = s.lower()
+    if low in ("true", "false"):
+        return low == "true"
+    try:
+        if s and all(c in "-0123456789" for c in s) and s.count("-") <= 1 and not s.endswith("-"):
+            return int(s)
+    except ValueError:
+        pass
+    try:
+        if s and any(c.isdigit() for c in s):
+            f = float(s)
+            if f.is_integer() and "." not in s and "e" not in low:
+                return int(f)
+            return f
+    except ValueError:
+        pass
+    return "" if val is None else str(val)
 
 
 def _read_image(path: Path) -> Image.Image:
@@ -168,10 +237,12 @@ class PHCUSInput:
         }
 
     RETURN_TYPES  = ("IMAGE", "MASK", "STRING", "STRING", "INT", "INT", "INT", "INT", "FLOAT",
-                     "IMAGE", "IMAGE", "IMAGE", "INT")
+                     "IMAGE", "IMAGE", "IMAGE", "INT",
+                     "*", "*", "*", "*", "STRING")
     RETURN_NAMES  = ("Canvas", "Mask", "Prompt", "Negative Prompt",
                      "Width", "Height", "Seed", "Custom Step", "CFG",
-                     "Image 1", "Image 2", "Image 3", "Zoom")
+                     "Image 1", "Image 2", "Image 3", "Zoom",
+                     "Param 1", "Param 2", "Param 3", "Param 4", "Params JSON")
     FUNCTION  = "execute"
     CATEGORY  = "PH-CU-S"
 
@@ -244,10 +315,29 @@ class PHCUSInput:
         zoom_res = int(_read_text(zoom_path, "0"))
         print(f"[PH-CU-S] Zoom={zoom_res}")
 
+        params_dict, params_raw = _read_exchange_params(client_id)
+
+        def read_param_slot(slot_idx: int, fallback):
+            key = f"p{slot_idx}"
+            if key in params_dict and params_dict[key] is not None:
+                return params_dict[key]
+            txt_p = ex / f"param_{slot_idx}{suffix}.txt"
+            if not txt_p.exists() and client_id:
+                txt_p = ex / f"param_{slot_idx}.txt"
+            if txt_p.exists():
+                return _coerce_param_value(_read_text(txt_p, ""), "auto")
+            return fallback
+
+        p1 = read_param_slot(1, "")
+        p2 = read_param_slot(2, 0)
+        p3 = read_param_slot(3, 0.0)
+        p4 = read_param_slot(4, "")
+        log_debug(f"execute() params: p1={p1!r}, p2={p2!r}, p3={p3!r}, p4={p4!r}")
+
         return (canvas_t, mask_t.unsqueeze(0), prompt, negative,
                 w, h, seed_val, custom_step, cfg_val,
                 _load_extra_image(1, client_id), _load_extra_image(2, client_id), _load_extra_image(3, client_id),
-                zoom_res)
+                zoom_res, p1, p2, p3, p4, params_raw)
 
     @classmethod
     def IS_CHANGED(cls, client_id=""):
@@ -280,6 +370,12 @@ class PHCUSInput:
         for i in range(1, 4):
             FileWatcher.has_changed(check_file(f"extra_img_{i}"))
         FileWatcher.has_changed(check_file("zoom_resolution"))
+        for i in range(1, 5):
+            FileWatcher.has_changed(check_file(f"param_{i}"))
+        p_json = EXCHANGE_DIR / f"params{suffix}.json"
+        if not p_json.exists() and client_id:
+            p_json = EXCHANGE_DIR / "params.json"
+        FileWatcher.has_changed(str(p_json))
 
         log_debug("IS_CHANGED() returning NaN (always execute)")
         return float("NaN")
@@ -977,6 +1073,62 @@ class PHCUSPromptEnhancer:
             return (user_text,)
 
 
+class PHCUSParam:
+    """Reads any named parameter from PHCUSInput Params JSON (or exchange/params.json) with typed fallback."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "key": ("STRING", {"default": "kandin_scale"}),
+                "default_value": ("STRING", {"default": "4x"}),
+                "value_type": (["auto", "string", "int", "float", "bool"], {"default": "auto"}),
+            },
+            "optional": {
+                "params_json": ("STRING", {"default": "", "forceInput": True}),
+                "client_id": ("STRING", {"default": ""}),
+            },
+        }
+
+    RETURN_TYPES = ("*",)
+    RETURN_NAMES = ("Value",)
+    FUNCTION = "execute"
+    CATEGORY = "PH-CU-S"
+
+    def execute(self, key: str, default_value: str = "", value_type: str = "auto", params_json: str = "", client_id: str = ""):
+        data = {}
+        if params_json and params_json.strip():
+            try:
+                parsed = json.loads(params_json)
+                if isinstance(parsed, dict):
+                    data = parsed
+            except Exception:
+                data = {}
+        if not data:
+            data, _ = _read_exchange_params(client_id)
+
+        cur = data
+        found = False
+        if key:
+            parts = [p for p in key.split(".") if p]
+            ok = bool(parts)
+            for part in parts:
+                if isinstance(cur, dict) and part in cur:
+                    cur = cur[part]
+                else:
+                    ok = False
+                    break
+            if ok and cur is not None and cur != "":
+                found = True
+
+        raw_val = cur if found else default_value
+        return (_coerce_param_value(raw_val, value_type),)
+
+    @classmethod
+    def IS_CHANGED(cls, key="", default_value="", value_type="auto", params_json="", client_id=""):
+        return float("NaN")
+
+
 NODE_CLASS_MAPPINGS = {
     "PHCUSInput":          PHCUSInput,
     "PHCUSOutput":         PHCUSOutput,
@@ -985,6 +1137,7 @@ NODE_CLASS_MAPPINGS = {
     "PHCUSInpaintStitch":  PHCUSInpaintStitch,
     "PHCUSImageResize":    PHCUSImageResize,
     "PHCUSPromptEnhancer": PHCUSPromptEnhancer,
+    "PHCUSParam":          PHCUSParam,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -995,4 +1148,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "PHCUSInpaintStitch":  "🎨 PH-CU-S Inpaint Stitch",
     "PHCUSImageResize":    "🎨 PH-CU-S Image Resize",
     "PHCUSPromptEnhancer": "🎨 PH-CU-S Prompt Enhancer",
+    "PHCUSParam":          "🎨 PH-CU-S Param",
 }

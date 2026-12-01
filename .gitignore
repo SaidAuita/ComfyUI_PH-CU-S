@@ -3,3 +3,4 @@ exchange/
 *.pyc
 .idea/
 .vscode/
+.tracking

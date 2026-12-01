@@ -3,10 +3,13 @@ import random
 import time
 import hashlib
 import urllib.request
+import struct
+import zlib
 from pathlib import Path
 from io import BytesIO
 
 import torch
+import torch.nn.functional as F
 import numpy as np
 from PIL import Image, ImageOps
 import folder_paths
@@ -15,7 +18,7 @@ from nodes import SaveImage
 PLUGIN_ROOT  = Path(os.path.dirname(os.path.abspath(__file__)))
 EXCHANGE_DIR = PLUGIN_ROOT / "exchange"
 
-__version__ = "3.61.00"
+__version__ = "3.65.99"
 print(f"[PH-CU-S] Custom node version {__version__} loaded.")
 
 
@@ -67,7 +70,10 @@ def _read_image(path: Path) -> Image.Image:
 
 
 def _image_to_tensor(img: Image.Image):
-    arr = np.array(img.convert("RGB"), dtype=np.float32) / 255.0
+    if "A" in img.getbands():
+        arr = np.array(img.convert("RGBA"), dtype=np.float32) / 255.0
+    else:
+        arr = np.array(img.convert("RGB"), dtype=np.float32) / 255.0
     return torch.from_numpy(arr)[None]
 
 
@@ -302,10 +308,50 @@ class PHCUSSaveSeed:
         dest = EXCHANGE_DIR / f"seed_result{suffix}.txt"
         try:
             dest.write_text(str(seed), encoding="utf-8")
+            if suffix:
+                try:
+                    (EXCHANGE_DIR / "seed_result.txt").write_text(str(seed), encoding="utf-8")
+                except Exception:
+                    pass
             print(f"[PH-CU-S] seed_result{suffix}.txt ← {seed}")
         except OSError as exc:
             print(f"[PH-CU-S] Cannot write seed_result.txt: {exc}")
         return (seed,)
+
+
+def embed_png_dpi(file_path, dpi):
+    try:
+        p = Path(file_path)
+        if not p.exists() or not dpi or dpi <= 0:
+            return
+        data = p.read_bytes()
+        if len(data) < 33 or data[:8] != b'\x89PNG\r\n\x1a\n':
+            return
+        ppm = int(round(dpi / 0.0254))
+        phys_data = struct.pack('>IIB', ppm, ppm, 1)
+        phys_crc = zlib.crc32(b'pHYs' + phys_data) & 0xffffffff
+        phys_chunk = struct.pack('>I', 9) + b'pHYs' + phys_data + struct.pack('>I', phys_crc)
+        
+        new_chunks = [data[:8]]
+        pos = 8
+        ihdr_found = False
+        while pos < len(data):
+            if pos + 8 > len(data):
+                break
+            length, = struct.unpack('>I', data[pos:pos+4])
+            ctype = data[pos+4:pos+8]
+            chunk = data[pos:pos+8+length+4]
+            pos += 8 + length + 4
+            if ctype == b'pHYs':
+                continue
+            new_chunks.append(chunk)
+            if ctype == b'IHDR':
+                new_chunks.append(phys_chunk)
+                ihdr_found = True
+        if ihdr_found:
+            p.write_bytes(b''.join(new_chunks))
+    except Exception as exc:
+        log_debug(f"embed_png_dpi error on {file_path}: {exc}")
 
 
 class PHCUSOutput(SaveImage):
@@ -364,6 +410,29 @@ class PHCUSOutput(SaveImage):
                     except OSError:
                         pass
 
+        # Backup plan: Corner pixels clamp for transparent images
+        # Controlled dynamically via exchange file (corner_pixels.txt)
+        enable_corner_pixels = False
+        corner_flag_file = EXCHANGE_DIR / f"corner_pixels{suffix}.txt"
+        if not corner_flag_file.exists() and client_id:
+            corner_flag_file = EXCHANGE_DIR / "corner_pixels.txt"
+
+        if corner_flag_file.exists():
+            try:
+                val = corner_flag_file.read_text(encoding="utf-8").strip().lower()
+                enable_corner_pixels = val in ("1", "true", "on", "yes", "+")
+            except Exception:
+                pass
+
+        if enable_corner_pixels and output_image.shape[-1] == 4:
+            log_debug("PHCUSOutput.execute: applying backup corner pixels fix (min_alpha=1/255)")
+            output_image = output_image.clone()
+            min_alpha = 1.0 / 255.0
+            output_image[:, 0, 0, 3] = torch.clamp(output_image[:, 0, 0, 3], min=min_alpha)
+            output_image[:, 0, -1, 3] = torch.clamp(output_image[:, 0, -1, 3], min=min_alpha)
+            output_image[:, -1, 0, 3] = torch.clamp(output_image[:, -1, 0, 3], min=min_alpha)
+            output_image[:, -1, -1, 3] = torch.clamp(output_image[:, -1, -1, 3], min=min_alpha)
+
         result   = self.save_images(output_image, filename_prefix, prompt, extra_pnginfo)
         filename = result["ui"]["images"][0]["filename"]
         
@@ -373,6 +442,42 @@ class PHCUSOutput(SaveImage):
         # Copy the result image to exchange folder for the plugin to read
         temp_path = Path(self.output_dir) / filename
         log_debug(f"PHCUSOutput.execute: temp_path={temp_path} (exists={temp_path.exists()})")
+
+        def read_param(name, default=""):
+            p_path = EXCHANGE_DIR / f"{name}{suffix}.txt"
+            if p_path.exists():
+                try:
+                    return p_path.read_text(encoding="utf-8").strip()
+                except Exception:
+                    pass
+            p_path_nosuf = EXCHANGE_DIR / f"{name}.txt"
+            if p_path_nosuf.exists():
+                try:
+                    return p_path_nosuf.read_text(encoding="utf-8").strip()
+                except Exception:
+                    pass
+            return default
+
+        # Read DPI from exchange (dpi.txt or canvas.png) and embed into temp_path
+        try:
+            dpi_val = None
+            dpi_str = read_param("dpi", "")
+            if dpi_str:
+                dpi_val = float(dpi_str)
+            else:
+                canvas_path = EXCHANGE_DIR / f"canvas{suffix}.png"
+                if not canvas_path.exists() and suffix:
+                    canvas_path = EXCHANGE_DIR / "canvas.png"
+                if canvas_path.exists():
+                    with Image.open(canvas_path) as im_c:
+                        c_dpi = im_c.info.get("dpi")
+                        if c_dpi and c_dpi[0] > 0:
+                            dpi_val = float(c_dpi[0])
+            if dpi_val and dpi_val > 0:
+                embed_png_dpi(temp_path, dpi_val)
+                log_debug(f"PHCUSOutput.execute: Embedded DPI {dpi_val} into {temp_path}")
+        except Exception as exc:
+            log_debug(f"PHCUSOutput.execute: Error embedding DPI: {exc}")
 
         result_path = EXCHANGE_DIR / f"result{suffix}.png"
         try:
@@ -384,21 +489,6 @@ class PHCUSOutput(SaveImage):
 
         # --- Save copy to disk based on output settings ---
         try:
-            def read_param(name, default=""):
-                p_path = EXCHANGE_DIR / f"{name}{suffix}.txt"
-                if p_path.exists():
-                    try:
-                        return p_path.read_text(encoding="utf-8").strip()
-                    except Exception:
-                        pass
-                p_path_nosuf = EXCHANGE_DIR / f"{name}.txt"
-                if p_path_nosuf.exists():
-                    try:
-                        return p_path_nosuf.read_text(encoding="utf-8").strip()
-                    except Exception:
-                        pass
-                return default
-
             output_mode = read_param("output_mode", "photoshop").lower()
             
             # Determine base output dir
@@ -410,15 +500,50 @@ class PHCUSOutput(SaveImage):
                 base_out_dir = Path(base_out_dir_str)
             log_debug(f"PHCUSOutput.execute: base_out_dir={base_out_dir}")
 
-            if output_mode in ("folder", "all"):
+            # Clean up name to be a safe directory/file name
+            def make_safe(name):
+                for char in r'<>:"/\|?*':
+                    name = name.replace(char, '-')
+                return name.strip()
+
+            big_batch_filename = read_param("big_batch_filename", "").strip()
+            big_batch_subfolder = read_param("big_batch_subfolder", "").strip()
+
+            if big_batch_filename:
+                final_out_dir = base_out_dir
+                if big_batch_subfolder:
+                    clean_parts = [make_safe(p) for p in big_batch_subfolder.replace("\\", "/").split("/") if p]
+                    if clean_parts:
+                        final_out_dir = final_out_dir.joinpath(*clean_parts)
+                try:
+                    final_out_dir.mkdir(parents=True, exist_ok=True)
+                    log_debug(f"PHCUSOutput.execute: Big batch dir={final_out_dir}")
+                except Exception as exc:
+                    log_debug(f"PHCUSOutput.execute: Cannot create big batch dir {final_out_dir}: {exc}")
+                    final_out_dir = base_out_dir
+
+                safe_name = make_safe(big_batch_filename)
+                if not safe_name.lower().endswith(".png"):
+                    safe_name += ".png"
+                final_file_path = final_out_dir / safe_name
+                log_debug(f"PHCUSOutput.execute: Big batch target file path={final_file_path}")
+                try:
+                    import shutil
+                    shutil.copy2(temp_path, final_file_path)
+                    print(f"[PH-CU-S] Big Batch saved: {final_file_path}")
+                    log_debug(f"[PH-CU-S] Big Batch saved: {final_file_path}")
+                except Exception as exc:
+                    print(f"[PH-CU-S] Failed to save Big Batch copy: {exc}")
+                    log_debug(f"[PH-CU-S] Failed to save Big Batch copy: {exc}")
+
+                last_saved_folder_file = EXCHANGE_DIR / f"last_saved_folder{suffix}.txt"
+                try:
+                    last_saved_folder_file.write_text(str(final_out_dir), encoding="utf-8")
+                except Exception:
+                    pass
+            elif output_mode in ("folder", "all"):
                 output_folder_date = read_param("output_folder_date", "false").lower() == "true"
                 log_debug(f"PHCUSOutput.execute: output_folder_date={output_folder_date}")
-
-                # Clean up name to be a safe directory/file name
-                def make_safe(name):
-                    for char in r'<>:"/\|?*':
-                        name = name.replace(char, '-')
-                    return name.strip()
 
                 target_subfolder = ""
                 if output_folder_date:
@@ -490,14 +615,384 @@ class PHCUSOutput(SaveImage):
         return result
 
 
+def _gaussian_blur_tensor(t: torch.Tensor, radius: int) -> torch.Tensor:
+    if radius <= 0:
+        return t
+    sigma = max(0.5, radius / 2.0)
+    ksize = int(2 * radius + 1)
+    x = torch.arange(ksize, dtype=torch.float32, device=t.device) - radius
+    kernel_1d = torch.exp(-0.5 * (x / sigma) ** 2)
+    kernel_1d = kernel_1d / kernel_1d.sum()
+    k1 = kernel_1d.view(1, 1, 1, -1)
+    k2 = kernel_1d.view(1, 1, -1, 1)
+    pad = radius
+    padded = F.pad(t, (pad, pad, pad, pad), mode="replicate")
+    blurred = F.conv2d(padded, k1)
+    blurred = F.conv2d(blurred, k2)
+    return blurred
+
+
+class PHCUSInpaintCrop:
+    """
+    PH-CU-S Inpaint Crop: Extracts the masked selection area from the Photoshop Canvas,
+    adds customizable context padding, and scales the region to model-friendly dimensions (e.g. 1024).
+    Outputs cropped image, cropped mask, crop_info metadata wire, and crop dimensions.
+    """
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE", {"tooltip": "Full image from Photoshop (Canvas output of PHCUSInput)"}),
+                "mask": ("MASK", {"tooltip": "Selection mask from Photoshop (Mask output of PHCUSInput)"}),
+                "target_size": ("INT", {"default": 1024, "min": 64, "max": 8192, "step": 8, "tooltip": "Target resolution (long side) in px"}),
+                "context_px": ("INT", {"default": 64, "min": 0, "max": 1024, "step": 8, "tooltip": "Padding pixels around selection bounding box"}),
+                "context_pct": ("FLOAT", {"default": 10.0, "min": 0.0, "max": 100.0, "step": 1.0, "tooltip": "Extra context percentage of bbox"}),
+                "mask_grow": ("INT", {"default": 8, "min": 0, "max": 256, "step": 1, "tooltip": "Dilate/expand mask by N pixels"}),
+                "mask_blur": ("INT", {"default": 4, "min": 0, "max": 256, "step": 1, "tooltip": "Feather blur on cropped mask for sampling"}),
+                "softness": ("INT", {"default": 16, "min": 0, "max": 150, "step": 1, "tooltip": "Seam feather width for seamless blend in PHCUSInpaintStitch"}),
+                "invert_mask": ("BOOLEAN", {"default": False, "tooltip": "Invert mask (inpaint outside selection)"}),
+                "multiple_of": ([8, 16, 32, 64], {"default": 8, "tooltip": "Align dimensions to multiple of N"}),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE", "MASK", "PHCUS_CROP_INFO", "INT", "INT")
+    RETURN_NAMES = ("image", "mask", "crop_info", "width", "height")
+    FUNCTION = "execute"
+    CATEGORY = "🎨 PH-CU-S"
+
+    def execute(self, image, mask, target_size=1024, context_px=64, context_pct=10.0,
+                mask_grow=8, mask_blur=4, softness=16, invert_mask=False, multiple_of=8):
+        B, H, W, C = image.shape
+
+        # Normalize mask to 4D tensor [B, 1, H, W]
+        if mask is None:
+            mask = torch.zeros((B, 1, H, W), dtype=torch.float32, device=image.device)
+        elif mask.dim() == 2:
+            mask = mask.unsqueeze(0).unsqueeze(0).to(image.device)
+        elif mask.dim() == 3:
+            mask = mask.unsqueeze(1).to(image.device)
+        else:
+            mask = mask.to(image.device)
+
+        if mask.shape[-2:] != (H, W):
+            mask = F.interpolate(mask, size=(H, W), mode="nearest")
+
+        if invert_mask:
+            mask = 1.0 - mask
+
+        # Optional mask grow (morphological dilation)
+        if mask_grow > 0:
+            k = int(2 * mask_grow + 1)
+            mask = F.max_pool2d(mask, kernel_size=k, stride=1, padding=mask_grow)
+
+        # Detect bounding box of mask
+        m_bool = (mask[0, 0] > 0.5)
+        indices = torch.nonzero(m_bool)
+        if indices.numel() == 0:
+            x0, y0, x1, y1 = 0, 0, W, H
+        else:
+            y0 = int(indices[:, 0].min().item())
+            x0 = int(indices[:, 1].min().item())
+            y1 = int(indices[:, 0].max().item()) + 1
+            x1 = int(indices[:, 1].max().item()) + 1
+
+        bw = max(1, x1 - x0)
+        bh = max(1, y1 - y0)
+        ctx = max(int(context_px), int(softness))
+        pad_w = int(ctx * 2 + bw * (float(context_pct) / 100.0))
+        pad_h = int(ctx * 2 + bh * (float(context_pct) / 100.0))
+        rw = min(W, bw + pad_w)
+        rh = min(H, bh + pad_h)
+
+        cx = (x0 + x1) / 2.0
+        cy = (y0 + y1) / 2.0
+        rx = max(0, min(W - rw, int(round(cx - rw / 2.0))))
+        ry = max(0, min(H - rh, int(round(cy - rh / 2.0))))
+
+        # Calculate model target size preserving crop aspect ratio
+        aspect = rw / float(rh)
+        mult = int(multiple_of)
+        if rw >= rh:
+            out_w = int(target_size)
+            out_h = int(round((target_size / aspect) / mult) * mult)
+        else:
+            out_h = int(target_size)
+            out_w = int(round((target_size * aspect) / mult) * mult)
+        out_w = max(mult, out_w)
+        out_h = max(mult, out_h)
+
+        crop_img = image[:, ry:ry+rh, rx:rx+rw, :]
+        crop_mask = mask[:, :, ry:ry+rh, rx:rx+rw]
+        sub_mask_clean = crop_mask.clone()
+
+        if mask_blur > 0:
+            crop_mask = _gaussian_blur_tensor(crop_mask, int(mask_blur))
+
+        crop_img_out = F.interpolate(crop_img.permute(0, 3, 1, 2), size=(out_h, out_w), mode="bilinear", align_corners=False).permute(0, 2, 3, 1)
+        crop_mask_out = F.interpolate(crop_mask, size=(out_h, out_w), mode="bilinear", align_corners=False).squeeze(1)
+
+        crop_info = {
+            "orig_image": image,
+            "sub_mask": sub_mask_clean,
+            "rx": rx, "ry": ry, "rw": rw, "rh": rh,
+            "orig_w": W, "orig_h": H,
+            "out_w": out_w, "out_h": out_h,
+            "softness": int(softness),
+            "blend_mode": "mask",
+        }
+        return (crop_img_out, crop_mask_out, crop_info, out_w, out_h)
+
+
+class PHCUSInpaintStitch:
+    """
+    PH-CU-S Inpaint Stitch: Takes the inpainted crop and seamlessly stitches it back into
+    the original full-resolution Photoshop canvas with soft feathered edge blending.
+    """
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE", {"tooltip": "Inpainted crop from VAE Decode"}),
+                "crop_info": ("PHCUS_CROP_INFO", {"tooltip": "Metadata wire from PHCUSInpaintCrop"}),
+            },
+            "optional": {
+                "softness": ("INT", {"default": -1, "min": -1, "max": 150, "step": 1, "tooltip": "Override seam softness (-1 = use from crop)"}),
+                "blend_mode": (["mask", "whole_crop"], {"default": "mask", "tooltip": "'mask' = replace only painted area; 'whole_crop' = replace entire crop region"}),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("image",)
+    FUNCTION = "execute"
+    CATEGORY = "🎨 PH-CU-S"
+
+    def execute(self, image, crop_info, softness=-1, blend_mode="mask"):
+        if not isinstance(crop_info, dict) or "orig_image" not in crop_info:
+            return (image,)
+
+        rx = crop_info["rx"]
+        ry = crop_info["ry"]
+        rw = crop_info["rw"]
+        rh = crop_info["rh"]
+        s = int(softness) if softness >= 0 else int(crop_info.get("softness", 16))
+
+        dev = image.device
+        orig_image = crop_info["orig_image"].to(dev)
+
+        # Support alpha channel (RGBA):
+        # If either the model output (e.g. background removal) or original canvas has alpha (4 channels),
+        # preserve transparency so it returns a 4-channel RGBA tensor.
+        has_alpha = (image.shape[-1] == 4) or (orig_image.shape[-1] == 4)
+
+        if has_alpha:
+            if image.shape[-1] == 3:
+                alpha_img = torch.ones((*image.shape[:-1], 1), device=dev, dtype=image.dtype)
+                image = torch.cat([image, alpha_img], dim=-1)
+            elif image.shape[-1] > 4:
+                image = image[..., :4]
+
+            if orig_image.shape[-1] == 3:
+                alpha_orig = torch.ones((*orig_image.shape[:-1], 1), device=dev, dtype=orig_image.dtype)
+                orig_image = torch.cat([orig_image, alpha_orig], dim=-1)
+            elif orig_image.shape[-1] > 4:
+                orig_image = orig_image[..., :4]
+        else:
+            if image.shape[-1] > 3:
+                image = image[..., :3]
+            if orig_image.shape[-1] > 3:
+                orig_image = orig_image[..., :3]
+
+        inpaint_back = F.interpolate(
+            image.permute(0, 3, 1, 2),
+            size=(rh, rw),
+            mode="bilinear",
+            align_corners=False
+        ).permute(0, 2, 3, 1)
+        bm = str(blend_mode).lower().replace(" ", "_")
+
+        if bm == "whole_crop":
+            alpha_patch = torch.ones((1, 1, rh, rw), device=dev)
+            if s > 0 and rh > 2 * s and rw > 2 * s:
+                alpha_patch = F.pad(alpha_patch[:, :, s:-s, s:-s], (s, s, s, s), mode="constant", value=0.0)
+                alpha_patch = _gaussian_blur_tensor(alpha_patch, s)
+        else:
+            sub_mask = crop_info["sub_mask"].to(dev)
+            if s > 0:
+                blurred = _gaussian_blur_tensor(sub_mask, s)
+                alpha_patch = torch.where(sub_mask > 0.5, torch.ones_like(blurred), blurred)
+            else:
+                alpha_patch = (sub_mask > 0.5).float()
+
+        alpha_4d = alpha_patch.permute(0, 2, 3, 1)
+        result = orig_image.clone()
+        orig_patch = result[:, ry:ry+rh, rx:rx+rw, :]
+
+        if has_alpha:
+            result[:, ry:ry+rh, rx:rx+rw, :3] = inpaint_back[..., :3] * alpha_4d + orig_patch[..., :3] * (1.0 - alpha_4d)
+            result[:, ry:ry+rh, rx:rx+rw, 3:4] = inpaint_back[..., 3:4] * alpha_4d + orig_patch[..., 3:4] * (1.0 - alpha_4d)
+        else:
+            result[:, ry:ry+rh, rx:rx+rw, :] = inpaint_back * alpha_4d + orig_patch * (1.0 - alpha_4d)
+
+        return (result,)
+
+
+class PHCUSImageResize:
+    """
+    PH-CU-S Image Resize: Resizes image to exact target dimensions (width × height).
+    Used to restore original Photoshop document dimensions after model processing.
+    """
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE", {"tooltip": "Image from VAE Decode"}),
+                "width": ("INT", {"default": 1024, "min": 1, "max": 16384, "step": 1, "tooltip": "Target width in pixels"}),
+                "height": ("INT", {"default": 1024, "min": 1, "max": 16384, "step": 1, "tooltip": "Target height in pixels"}),
+            },
+            "optional": {
+                "mode": (["bicubic", "bilinear", "nearest"], {"default": "bicubic"}),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE", "INT", "INT")
+    RETURN_NAMES = ("image", "width", "height")
+    FUNCTION = "execute"
+    CATEGORY = "🎨 PH-CU-S"
+
+    def execute(self, image, width, height, mode="bicubic"):
+        target_w = int(width)
+        target_h = int(height)
+        if target_w <= 0 or target_h <= 0:
+            return (image, image.shape[2], image.shape[1])
+        if image.shape[2] == target_w and image.shape[1] == target_h:
+            return (image, target_w, target_h)
+        align_corners = False if mode in ("bilinear", "bicubic") else None
+        resized = F.interpolate(
+            image.permute(0, 3, 1, 2),
+            size=(target_h, target_w),
+            mode=mode,
+            align_corners=align_corners
+        ).permute(0, 2, 3, 1)
+        return (resized, target_w, target_h)
+
+
+DEFAULT_QWEN_PROMPT_FORMULA = (
+    "You are an image prompt writer for the Qwen Image 2.1 model. "
+    "Turn the request below into one long English paragraph that describes the finished image as if you were looking at it. "
+    "You are not talking to the user and not talking to a renderer: you are an observer reporting what is in the frame.\n\n"
+    "Work through these steps in order:\n"
+    "1. Read the request and keep every named object, text string, stated colour, position, and count unchanged.\n"
+    "2. Decide medium and style: if unspecified, make it a realistic photograph.\n"
+    "3. Write an opening sentence: 'The image is a <style> <medium> of <subject>, <the background and its palette>.'\n"
+    "4. Describe key elements and their positions (upper-left, center, lower third, etc.).\n"
+    "5. Detail surfaces, materials, lighting, colors, and shadows.\n"
+    "6. Present tense, third person, declarative. Never address anyone, never add quality buzzwords like 'masterpiece' or '8K'.\n"
+    "7. Write the description in English whatever language the request is in. Return only the paragraph: no title, no notes, no preamble.\n\n"
+    "REQUEST:\n"
+)
+
+
+class PHCUSPromptEnhancer:
+    """
+    PH-CU-S Prompt Enhancer: Uses the loaded VLM / CLIP model (e.g. Qwen3-VL) to expand
+    and enhance user prompts for Qwen Image 2.1, completely independent of external plugins.
+    """
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "clip": ("CLIP", {"tooltip": "VLM / CLIP model from CLIPLoader"}),
+                "prompt": ("STRING", {"forceInput": True, "tooltip": "Input prompt from PHCUSInput"}),
+            },
+            "optional": {
+                "client_id": ("STRING", {"default": "", "tooltip": "Client ID for multi-client routing"}),
+                "system_instruction": ("STRING", {
+                    "multiline": True,
+                    "default": DEFAULT_QWEN_PROMPT_FORMULA,
+                    "tooltip": "System prompt / template for expansion"
+                }),
+                "max_length": ("INT", {"default": 512, "min": 64, "max": 2048, "step": 16}),
+                "temperature": ("FLOAT", {"default": 0.3, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "seed": ("INT", {"default": 1, "min": 0, "max": 0xffffffffffffffff}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("prompt",)
+    FUNCTION = "enhance"
+    CATEGORY = "🎨 PH-CU-S"
+
+    def enhance(self, clip, prompt, client_id="", system_instruction=DEFAULT_QWEN_PROMPT_FORMULA, max_length=512, temperature=0.3, seed=1):
+        if not prompt or not str(prompt).strip():
+            return ("",)
+
+        user_text = str(prompt).strip()
+        full_text = f"{system_instruction.strip()}\n{user_text}\n"
+
+        try:
+            tokens = clip.tokenize(
+                full_text,
+                min_length=1,
+                thinking=False,
+            )
+            generated_ids = clip.generate(
+                tokens,
+                do_sample=(temperature > 0),
+                max_length=max_length,
+                temperature=temperature,
+                top_k=64,
+                top_p=0.95,
+                repetition_penalty=1.05,
+                seed=seed,
+            )
+            out = clip.decode(generated_ids)
+            if not isinstance(out, str):
+                out = str(out or "")
+
+            if "</think>" in out:
+                out = out.split("</think>")[-1].strip()
+
+            out = out.strip()
+            if not out:
+                out = user_text
+
+            # Write enhanced prompt to exchange folder for PH-CU-S history logging
+            try:
+                suffix = f"_{client_id.strip()}" if client_id and client_id.strip() else ""
+                dest = EXCHANGE_DIR / f"enhanced_prompt{suffix}.txt"
+                dest.write_text(out, encoding="utf-8")
+                if suffix:
+                    try:
+                        (EXCHANGE_DIR / "enhanced_prompt.txt").write_text(out, encoding="utf-8")
+                    except Exception:
+                        pass
+                print(f"[PH-CU-S] enhanced_prompt{suffix}.txt ← {out[:60]}...")
+            except Exception as exc:
+                log_debug(f"PHCUSPromptEnhancer cannot write enhanced_prompt.txt: {exc}")
+
+            log_debug(f"PHCUSPromptEnhancer: enhanced prompt to {len(out)} chars")
+            return (out,)
+        except Exception as e:
+            log_debug(f"PHCUSPromptEnhancer fallback to raw prompt: {e}")
+            return (user_text,)
+
+
 NODE_CLASS_MAPPINGS = {
-    "PHCUSInput":    PHCUSInput,
-    "PHCUSOutput":   PHCUSOutput,
-    "PHCUSSaveSeed": PHCUSSaveSeed,
+    "PHCUSInput":          PHCUSInput,
+    "PHCUSOutput":         PHCUSOutput,
+    "PHCUSSaveSeed":       PHCUSSaveSeed,
+    "PHCUSInpaintCrop":    PHCUSInpaintCrop,
+    "PHCUSInpaintStitch":  PHCUSInpaintStitch,
+    "PHCUSImageResize":    PHCUSImageResize,
+    "PHCUSPromptEnhancer": PHCUSPromptEnhancer,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "PHCUSInput":    "🎨 PH-CU-S Input",
-    "PHCUSOutput":   "🎨 PH-CU-S Output",
-    "PHCUSSaveSeed": "🎨 PH-CU-S Save Seed",
+    "PHCUSInput":          "🎨 PH-CU-S Input",
+    "PHCUSOutput":         "🎨 PH-CU-S Output",
+    "PHCUSSaveSeed":       "🎨 PH-CU-S Save Seed",
+    "PHCUSInpaintCrop":    "🎨 PH-CU-S Inpaint Crop",
+    "PHCUSInpaintStitch":  "🎨 PH-CU-S Inpaint Stitch",
+    "PHCUSImageResize":    "🎨 PH-CU-S Image Resize",
+    "PHCUSPromptEnhancer": "🎨 PH-CU-S Prompt Enhancer",
 }

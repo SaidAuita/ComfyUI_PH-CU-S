@@ -4,6 +4,9 @@ description = "Photoshop ↔ ComfyUI bridge for real-time image generation insid
 version = "2.0.0"
 license = "MIT"
 
+[project.urls]
+Repository = "https://github.com/SaidAuita/ComfyUI_PH-CU-S"
+
 [tool.comfy]
 PublisherId = "ph-cu-s"
 DisplayName = "PH-CU-S"

@@ -553,3 +553,109 @@ async def vram_stats_handler(request):
         return web.json_response(data, headers={"Access-Control-Allow-Origin": "*"})
     except Exception as exc:
         return web.json_response({"error": str(exc), "processes": []}, status=500, headers={"Access-Control-Allow-Origin": "*"})
+
+
+_OPEN_WF_LOCK = threading.Lock()
+_OPEN_WF_STORE: dict[str, dict] = {}
+_OPEN_WF_LAST_ID: str = ""
+_CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+}
+
+
+def _resolve_server_workflow_json(rel_path: str, workflow_path: str):
+    """Best-effort read of workflow JSON on the ComfyUI server if client did not inline it."""
+    candidates: list[Path] = []
+    if rel_path:
+        clean_rel = rel_path.replace("\\", "/").lstrip("/")
+        if clean_rel.startswith("workflows/"):
+            clean_rel = clean_rel[len("workflows/"):]
+        if ".." not in clean_rel.split("/"):
+            try:
+                user_dir = Path(folder_paths.get_user_directory()).resolve()
+                wf_root = (user_dir / "default" / "workflows").resolve()
+                cand = (wf_root / clean_rel).resolve()
+                if wf_root in cand.parents and cand.suffix.lower() == ".json":
+                    candidates.append(cand)
+            except Exception:
+                pass
+    if workflow_path:
+        try:
+            wp = Path(workflow_path).resolve()
+            if wp.suffix.lower() == ".json" and wp.is_file():
+                candidates.append(wp)
+        except Exception:
+            pass
+    for c in candidates:
+        try:
+            if c.is_file():
+                return json.loads(c.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+    return None
+
+
+@PromptServer.instance.routes.options("/phcus/open_workflow")
+async def open_workflow_options_handler(request):
+    return web.Response(status=204, headers=_CORS_HEADERS)
+
+
+@PromptServer.instance.routes.post("/phcus/open_workflow")
+async def open_workflow_post_handler(request):
+    global _OPEN_WF_LAST_ID
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400, headers=_CORS_HEADERS)
+
+    req_id = _sanitize_client_id(body.get("reqId") or "") or uuid.uuid4().hex[:12]
+    rel_path = str(body.get("relPath") or "").replace("\\", "/").lstrip("/")
+    if rel_path.startswith("workflows/"):
+        rel_path = rel_path[len("workflows/"):]
+    wf_name = str(body.get("workflowName") or os.path.basename(rel_path) or "Workflow.json")
+    wf_path = str(body.get("workflowPath") or "")
+    wf_json = body.get("workflow")
+
+    if not isinstance(wf_json, dict):
+        wf_json = await asyncio.to_thread(_resolve_server_workflow_json, rel_path, wf_path)
+
+    entry = {
+        "reqId": req_id,
+        "relPath": rel_path,
+        "workflowName": wf_name,
+        "workflow": wf_json if isinstance(wf_json, dict) else None,
+        "ts": time.time(),
+    }
+
+    with _OPEN_WF_LOCK:
+        now = time.time()
+        expired = [k for k, v in _OPEN_WF_STORE.items() if now - v.get("ts", 0) > 600]
+        for k in expired:
+            _OPEN_WF_STORE.pop(k, None)
+        if len(_OPEN_WF_STORE) >= 16:
+            oldest_key = min(_OPEN_WF_STORE, key=lambda k: _OPEN_WF_STORE[k].get("ts", 0))
+            _OPEN_WF_STORE.pop(oldest_key, None)
+        _OPEN_WF_STORE[req_id] = entry
+        _OPEN_WF_LAST_ID = req_id
+
+    print(f"[PH-CU-S] Prepared workflow for UI open: {rel_path or wf_name} (id={req_id})")
+    if body.get("broadcast") and _bridge._ui_clients:
+        await _bridge.broadcast(_bridge._ui_clients[:1], "openWorkflow", entry)
+
+    return web.json_response(
+        {"ok": True, "reqId": req_id, "uiClients": len(_bridge._ui_clients)},
+        headers=_CORS_HEADERS,
+    )
+
+
+@PromptServer.instance.routes.get("/phcus/open_workflow")
+async def open_workflow_get_handler(request):
+    req_id = _sanitize_client_id(request.rel_url.query.get("id") or "")
+    with _OPEN_WF_LOCK:
+        target_id = req_id or _OPEN_WF_LAST_ID
+        entry = _OPEN_WF_STORE.get(target_id) if target_id else None
+    if not entry:
+        return web.json_response({"ok": False, "error": "not found"}, status=404, headers=_CORS_HEADERS)
+    return web.json_response({"ok": True, **entry}, headers=_CORS_HEADERS)

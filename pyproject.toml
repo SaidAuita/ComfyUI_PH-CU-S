@@ -1,7 +1,7 @@
 [project]
 name = "ComfyUI_PH-CU-S"
 description = "Photoshop ↔ ComfyUI bridge for real-time image generation inside Photoshop."
-version = "3.66.03"
+version = "3.66.04"
 license = "MIT"
 
 [project.urls]

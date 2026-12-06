@@ -1,8 +1,12 @@
 import os
+import re
 import json
 import random
+import shutil
+import threading
 import time
 import hashlib
+import urllib.parse
 import urllib.request
 import struct
 import zlib
@@ -19,22 +23,106 @@ from nodes import SaveImage
 PLUGIN_ROOT  = Path(os.path.dirname(os.path.abspath(__file__)))
 EXCHANGE_DIR = PLUGIN_ROOT / "exchange"
 
-__version__ = "3.66.00"
+__version__ = "3.66.01"
 print(f"[PH-CU-S] Custom node version {__version__} loaded.")
 
 
+class _AnyType(str):
+    """Wildcard socket type compatible with both modern ComfyUI IO.AnyType and legacy != checks."""
+    def __ne__(self, __value: object) -> bool:
+        return False
 
-def log_debug(msg):
+
+ANY_TYPE = _AnyType("*")
+
+_DEBUG_CACHE = {"ts": 0.0, "enabled": False, "client_id": ""}
+_MAX_DEBUG_LOG_BYTES = 2 * 1024 * 1024
+
+
+def _sanitize_client_id(client_id: str) -> str:
+    if not client_id:
+        return ""
+    return re.sub(r"[^a-zA-Z0-9_-]", "", str(client_id).strip())[:64]
+
+
+def _is_debug_enabled(client_id: str = "") -> bool:
+    cid = _sanitize_client_id(client_id)
+    now = time.monotonic()
+    if (now - _DEBUG_CACHE["ts"]) < 2.0 and _DEBUG_CACHE["client_id"] == cid:
+        return _DEBUG_CACHE["enabled"]
+    enabled = False
+    candidates = []
+    if cid:
+        candidates.append(EXCHANGE_DIR / f"debug_nodes_{cid}.txt")
+    candidates.append(EXCHANGE_DIR / "debug_nodes.txt")
+    for p in candidates:
+        if p.exists():
+            try:
+                val = p.read_text(encoding="utf-8").strip().lower()
+                enabled = val in ("1", "true", "yes", "on", "+")
+                break
+            except OSError:
+                pass
+    _DEBUG_CACHE["ts"] = now
+    _DEBUG_CACHE["enabled"] = enabled
+    _DEBUG_CACHE["client_id"] = cid
+    return enabled
+
+
+def log_debug(msg, client_id: str = ""):
+    if not _is_debug_enabled(client_id):
+        return
     try:
+        EXCHANGE_DIR.mkdir(parents=True, exist_ok=True)
         log_path = EXCHANGE_DIR / "debug_nodes.log"
+        try:
+            if log_path.exists() and log_path.stat().st_size > _MAX_DEBUG_LOG_BYTES:
+                old_path = EXCHANGE_DIR / "debug_nodes.log.old"
+                os.replace(log_path, old_path)
+        except OSError:
+            pass
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
     except Exception as e:
         print(f"Error writing to debug log: {e}")
 
 
+def _atomic_write_bytes(dest: Path, data: bytes):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.tmp_{os.getpid()}_{threading.get_ident()}"
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+    except OSError:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        dest.write_bytes(data)
+
+
+def _atomic_write_text(dest: Path, text: str):
+    _atomic_write_bytes(dest, str(text).encode("utf-8"))
+
+
+def _atomic_copy2(src: Path, dest: Path):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.tmp_{os.getpid()}_{threading.get_ident()}"
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dest)
+    except OSError:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        shutil.copy2(src, dest)
+
+
 class FileWatcher:
-    """Tracks file content changes via MD5 to trigger node re-execution."""
+    """Tracks file content changes via MD5 when explicit change detection is requested."""
     _cache: dict[str, str] = {}
 
     @classmethod
@@ -43,13 +131,10 @@ class FileWatcher:
             with open(path, "rb") as fh:
                 digest = hashlib.md5(fh.read()).hexdigest()
         except OSError:
-            log_debug(f"has_changed OSError for {os.path.basename(path)}")
             return True
         prev = cls._cache.get(path)
         cls._cache[path] = digest
-        changed = prev != digest
-        log_debug(f"has_changed {os.path.basename(path)}: prev={prev[:8] if prev else 'None'} curr={digest[:8]} changed={changed}")
-        return changed
+        return prev != digest
 
 
 def _read_text(path: Path, fallback: str = "") -> str:
@@ -59,11 +144,32 @@ def _read_text(path: Path, fallback: str = "") -> str:
         return fallback
 
 
+def _read_int(path: Path, default: int = 0) -> int:
+    raw = _read_text(path, "")
+    if not raw:
+        return default
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+def _read_float(path: Path, default: float = 0.0) -> float:
+    raw = _read_text(path, "")
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 def _read_exchange_params(client_id: str = "") -> tuple[dict, str]:
     """Reads universal programmable parameters from params[_client_id].json in EXCHANGE_DIR."""
-    suffix = f"_{client_id}" if client_id else ""
+    cid = _sanitize_client_id(client_id)
+    suffix = f"_{cid}" if cid else ""
     p = EXCHANGE_DIR / f"params{suffix}.json"
-    if not p.exists() and client_id:
+    if not p.exists() and cid:
         p = EXCHANGE_DIR / "params.json"
     try:
         raw = p.read_text(encoding="utf-8").strip()
@@ -127,18 +233,28 @@ def _coerce_param_value(val, value_type: str = "auto"):
     return "" if val is None else str(val)
 
 
-def _read_image(path: Path) -> Image.Image:
-    try:
-        raw = path.read_bytes()
-        img = Image.open(BytesIO(raw))
-        img.verify()
-        return Image.open(BytesIO(raw))
-    except Exception as exc:
-        print(f"[PH-CU-S] Cannot read {path.name}: {exc}")
-        return Image.new("RGB", (256, 256), 0)
+def _read_image(path: Path, retries: int = 3) -> Image.Image:
+    last_exc = None
+    for attempt in range(max(1, retries)):
+        try:
+            raw = path.read_bytes()
+            if not raw:
+                raise OSError("Empty image file")
+            img = Image.open(BytesIO(raw))
+            img.verify()
+            reopened = Image.open(BytesIO(raw))
+            reopened.load()
+            return reopened
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < retries and path.exists():
+                time.sleep(0.1)
+    print(f"[PH-CU-S] Cannot read {path.name}: {last_exc}")
+    return Image.new("RGB", (256, 256), 0)
 
 
 def _image_to_tensor(img: Image.Image):
+    img = ImageOps.exif_transpose(img)
     if "A" in img.getbands():
         arr = np.array(img.convert("RGBA"), dtype=np.float32) / 255.0
     else:
@@ -160,13 +276,14 @@ def _mask_to_tensor(img: Image.Image):
 
 
 def _load_extra_image(idx: int, client_id: str = "") -> torch.Tensor:
-    suffix = f"_{client_id}" if client_id else ""
+    cid = _sanitize_client_id(client_id)
+    suffix = f"_{cid}" if cid else ""
     # 1. Search directly in EXCHANGE_DIR first (from 3.60.14)
     direct_path = EXCHANGE_DIR / f"extra_img_{idx}{suffix}.png"
     if direct_path.exists():
         print(f"[PH-CU-S] Images slot {idx}: found direct → {direct_path}")
         return _image_to_tensor(_read_image(direct_path))
-    elif client_id:
+    elif cid:
         direct_path_fallback = EXCHANGE_DIR / f"extra_img_{idx}.png"
         if direct_path_fallback.exists():
             print(f"[PH-CU-S] Images slot {idx}: found fallback direct → {direct_path_fallback}")
@@ -174,7 +291,7 @@ def _load_extra_image(idx: int, client_id: str = "") -> torch.Tensor:
 
     # 2. Fallback to txt file
     txt_path = EXCHANGE_DIR / f"extra_img_{idx}{suffix}.txt"
-    if not txt_path.exists() and client_id:
+    if not txt_path.exists() and cid:
         txt_path = EXCHANGE_DIR / f"extra_img_{idx}.txt"
     raw_path = _read_text(txt_path, "").strip()
     if not raw_path:
@@ -188,8 +305,6 @@ def _load_extra_image(idx: int, client_id: str = "") -> torch.Tensor:
         return _image_to_tensor(_read_image(img_path))
 
     # 4. Resolve path relative to exchange folder (from 3.60.11)
-    # If absolute path does not match (macOS/Windows virtual environments mismatch)
-    import os
     base_name = os.path.basename(raw_path.replace("\\", "/"))
     exchange_fallback = EXCHANGE_DIR / base_name
     if exchange_fallback.exists():
@@ -197,25 +312,18 @@ def _load_extra_image(idx: int, client_id: str = "") -> torch.Tensor:
         return _image_to_tensor(_read_image(exchange_fallback))
 
     # 5. Resolve relative paths if ComfyUI is launched via bat-files (from 3.60.13)
-    # The relative path from the txt might contain "ComfyUI/" prefix or not.
-    # Try resolving relative to ComfyUI root directory.
-    # PLUGIN_ROOT is ComfyUI/custom_nodes/ComfyUI_PH-CU-S.
-    # So ComfyUI root is PLUGIN_ROOT.parent.parent
     comfy_root = PLUGIN_ROOT.parent.parent
-    
-    # Strip "ComfyUI/" prefix from raw_path if present, because we are already relative to comfy_root
     normalized_rel = raw_path.replace("\\", "/")
     if normalized_rel.startswith("ComfyUI/"):
         normalized_rel = normalized_rel[len("ComfyUI/"):]
     elif normalized_rel.startswith("/ComfyUI/"):
         normalized_rel = normalized_rel[len("/ComfyUI/"):]
-        
+
     rel_path = comfy_root / normalized_rel
     if rel_path.exists():
         print(f"[PH-CU-S] Images slot {idx}: resolved relative to ComfyUI root → {rel_path}")
         return _image_to_tensor(_read_image(rel_path))
-        
-    # Also try resolving relative to PLUGIN_ROOT's parent (custom_nodes) or PLUGIN_ROOT itself
+
     if "custom_nodes/" in normalized_rel:
         custom_node_rel = normalized_rel.split("custom_nodes/", 1)[1]
         resolved_custom = PLUGIN_ROOT / custom_node_rel
@@ -238,91 +346,96 @@ class PHCUSInput:
 
     RETURN_TYPES  = ("IMAGE", "MASK", "STRING", "STRING", "INT", "INT", "INT", "INT", "FLOAT",
                      "IMAGE", "IMAGE", "IMAGE", "INT",
-                     "*", "*", "*", "*", "STRING")
+                     ANY_TYPE, ANY_TYPE, ANY_TYPE, ANY_TYPE, "STRING")
     RETURN_NAMES  = ("Canvas", "Mask", "Prompt", "Negative Prompt",
                      "Width", "Height", "Seed", "Custom Step", "CFG",
                      "Image 1", "Image 2", "Image 3", "Zoom",
                      "Param 1", "Param 2", "Param 3", "Param 4", "Params JSON")
     FUNCTION  = "execute"
-    CATEGORY  = "PH-CU-S"
+    CATEGORY  = "🎨 PH-CU-S"
 
     def execute(self, client_id=""):
-        log_debug(f"execute() called with client_id={client_id!r}")
+        cid = _sanitize_client_id(client_id)
+        log_debug(f"execute() called with client_id={cid!r}", cid)
         ex = EXCHANGE_DIR
-        suffix = f"_{client_id}" if client_id else ""
+        suffix = f"_{cid}" if cid else ""
 
         canvas_path = ex / f"canvas{suffix}.png"
-        if not canvas_path.exists() and client_id:
-            canvas_path = ex / "canvas.png"
-            
         for _ in range(5):
             if canvas_path.exists():
                 break
-            time.sleep(0.5)
+            time.sleep(0.25)
+        if not canvas_path.exists() and cid:
+            fallback_canvas = ex / "canvas.png"
+            if fallback_canvas.exists():
+                canvas_path = fallback_canvas
 
         canvas_img = _read_image(canvas_path)
         w, h = canvas_img.size
         canvas_t = _image_to_tensor(canvas_img)
-        
+
         mask_path = ex / f"mask{suffix}.png"
-        if not mask_path.exists() and client_id:
+        if not mask_path.exists() and cid:
             mask_path = ex / "mask.png"
-        mask_t   = _mask_to_tensor(_read_image(mask_path))
+        if mask_path.exists():
+            mask_t = _mask_to_tensor(_read_image(mask_path))
+        else:
+            mask_t = torch.zeros((h, w), dtype=torch.float32)
 
         prompt_path = ex / f"prompt{suffix}.txt"
-        if not prompt_path.exists() and client_id:
+        if not prompt_path.exists() and cid:
             prompt_path = ex / "prompt.txt"
         prompt   = _read_text(prompt_path)
-        log_debug(f"execute() prompt path: {prompt_path.name}, content: {prompt!r}")
-        
+        log_debug(f"execute() prompt path: {prompt_path.name}, content: {prompt!r}", cid)
+
         neg_path = ex / f"negative{suffix}.txt"
-        if not neg_path.exists() and client_id:
+        if not neg_path.exists() and cid:
             neg_path = ex / "negative.txt"
         negative = _read_text(neg_path)
-        log_debug(f"execute() negative path: {neg_path.name}, content: {negative!r}")
+        log_debug(f"execute() negative path: {neg_path.name}, content: {negative!r}", cid)
 
         seed_fixed_path = ex / f"seed_fixed{suffix}.txt"
-        if not seed_fixed_path.exists() and client_id:
+        if not seed_fixed_path.exists() and cid:
             seed_fixed_path = ex / "seed_fixed.txt"
-        seed_fixed = int(_read_text(seed_fixed_path, "0"))
-        
+        seed_fixed = _read_int(seed_fixed_path, 0)
+
         seed_in_path = ex / f"seed_in{suffix}.txt"
-        if not seed_in_path.exists() and client_id:
+        if not seed_in_path.exists() and cid:
             seed_in_path = ex / "seed_in.txt"
-        seed_val   = int(_read_text(seed_in_path, "0"))
+        seed_val   = _read_int(seed_in_path, 0)
 
         if seed_fixed == 0:
             seed_val = random.randint(0, 2**32 - 1)
             print(f"[PH-CU-S] Random seed: {seed_val}")
         else:
             print(f"[PH-CU-S] Fixed seed: {seed_val}")
-        log_debug(f"execute() seed_fixed={seed_fixed}, seed_val={seed_val}")
+        log_debug(f"execute() seed_fixed={seed_fixed}, seed_val={seed_val}", cid)
 
         step_path = ex / f"step{suffix}.txt"
-        if not step_path.exists() and client_id:
+        if not step_path.exists() and cid:
             step_path = ex / "step.txt"
-        custom_step = int(_read_text(step_path, "0"))
-        
+        custom_step = _read_int(step_path, 0)
+
         cfg_path = ex / f"cfg{suffix}.txt"
-        if not cfg_path.exists() and client_id:
+        if not cfg_path.exists() and cid:
             cfg_path = ex / "cfg.txt"
-        cfg_val     = float(_read_text(cfg_path, "1.0"))
+        cfg_val     = _read_float(cfg_path, 1.0)
         print(f"[PH-CU-S] Step={custom_step}  CFG={cfg_val}")
 
         zoom_path = ex / f"zoom_resolution{suffix}.txt"
-        if not zoom_path.exists() and client_id:
+        if not zoom_path.exists() and cid:
             zoom_path = ex / "zoom_resolution.txt"
-        zoom_res = int(_read_text(zoom_path, "0"))
+        zoom_res = _read_int(zoom_path, 0)
         print(f"[PH-CU-S] Zoom={zoom_res}")
 
-        params_dict, params_raw = _read_exchange_params(client_id)
+        params_dict, params_raw = _read_exchange_params(cid)
 
         def read_param_slot(slot_idx: int, fallback):
             key = f"p{slot_idx}"
             if key in params_dict and params_dict[key] is not None:
                 return params_dict[key]
             txt_p = ex / f"param_{slot_idx}{suffix}.txt"
-            if not txt_p.exists() and client_id:
+            if not txt_p.exists() and cid:
                 txt_p = ex / f"param_{slot_idx}.txt"
             if txt_p.exists():
                 return _coerce_param_value(_read_text(txt_p, ""), "auto")
@@ -332,52 +445,15 @@ class PHCUSInput:
         p2 = read_param_slot(2, 0)
         p3 = read_param_slot(3, 0.0)
         p4 = read_param_slot(4, "")
-        log_debug(f"execute() params: p1={p1!r}, p2={p2!r}, p3={p3!r}, p4={p4!r}")
+        log_debug(f"execute() params: p1={p1!r}, p2={p2!r}, p3={p3!r}, p4={p4!r}", cid)
 
         return (canvas_t, mask_t.unsqueeze(0), prompt, negative,
                 w, h, seed_val, custom_step, cfg_val,
-                _load_extra_image(1, client_id), _load_extra_image(2, client_id), _load_extra_image(3, client_id),
+                _load_extra_image(1, cid), _load_extra_image(2, cid), _load_extra_image(3, cid),
                 zoom_res, p1, p2, p3, p4, params_raw)
 
     @classmethod
     def IS_CHANGED(cls, client_id=""):
-        log_debug(f"IS_CHANGED() called with client_id={client_id!r}")
-        suffix = f"_{client_id}" if client_id else ""
-        
-        def check_file(name):
-            p = EXCHANGE_DIR / f"{name}{suffix}.txt"
-            if not p.exists() and client_id:
-                p = EXCHANGE_DIR / f"{name}.txt"
-            return str(p)
-            
-        def check_img(name):
-            p = EXCHANGE_DIR / f"{name}{suffix}.png"
-            if not p.exists() and client_id:
-                p = EXCHANGE_DIR / f"{name}.png"
-            return str(p)
-
-        # Update all caches to avoid stale checks in case we need them,
-        # but always return NaN to force ComfyUI to re-execute this node
-        # so that it reads fresh values for every prompt queue run.
-        FileWatcher.has_changed(check_img("canvas"))
-        FileWatcher.has_changed(check_img("mask"))
-        FileWatcher.has_changed(check_file("prompt"))
-        FileWatcher.has_changed(check_file("negative"))
-        FileWatcher.has_changed(check_file("seed_in"))
-        FileWatcher.has_changed(check_file("seed_fixed"))
-        FileWatcher.has_changed(check_file("step"))
-        FileWatcher.has_changed(check_file("cfg"))
-        for i in range(1, 4):
-            FileWatcher.has_changed(check_file(f"extra_img_{i}"))
-        FileWatcher.has_changed(check_file("zoom_resolution"))
-        for i in range(1, 5):
-            FileWatcher.has_changed(check_file(f"param_{i}"))
-        p_json = EXCHANGE_DIR / f"params{suffix}.json"
-        if not p_json.exists() and client_id:
-            p_json = EXCHANGE_DIR / "params.json"
-        FileWatcher.has_changed(str(p_json))
-
-        log_debug("IS_CHANGED() returning NaN (always execute)")
         return float("NaN")
 
 
@@ -396,23 +472,28 @@ class PHCUSSaveSeed:
     RETURN_TYPES = ("INT",)
     RETURN_NAMES = ("seed",)
     FUNCTION     = "execute"
-    CATEGORY     = "PH-CU-S"
+    CATEGORY     = "🎨 PH-CU-S"
     OUTPUT_NODE  = True
 
     def execute(self, seed: int, client_id=""):
-        suffix = f"_{client_id}" if client_id else ""
+        cid = _sanitize_client_id(client_id)
+        suffix = f"_{cid}" if cid else ""
         dest = EXCHANGE_DIR / f"seed_result{suffix}.txt"
         try:
-            dest.write_text(str(seed), encoding="utf-8")
+            _atomic_write_text(dest, str(seed))
             if suffix:
                 try:
-                    (EXCHANGE_DIR / "seed_result.txt").write_text(str(seed), encoding="utf-8")
+                    _atomic_write_text(EXCHANGE_DIR / "seed_result.txt", str(seed))
                 except Exception:
                     pass
             print(f"[PH-CU-S] seed_result{suffix}.txt ← {seed}")
         except OSError as exc:
             print(f"[PH-CU-S] Cannot write seed_result.txt: {exc}")
         return (seed,)
+
+    @classmethod
+    def IS_CHANGED(cls, seed=0, client_id=""):
+        return float("NaN")
 
 
 def embed_png_dpi(file_path, dpi):
@@ -445,7 +526,7 @@ def embed_png_dpi(file_path, dpi):
                 new_chunks.append(phys_chunk)
                 ihdr_found = True
         if ihdr_found:
-            p.write_bytes(b''.join(new_chunks))
+            _atomic_write_bytes(p, b''.join(new_chunks))
     except Exception as exc:
         log_debug(f"embed_png_dpi error on {file_path}: {exc}")
 
@@ -469,31 +550,38 @@ class PHCUSOutput(SaveImage):
         }
 
     FUNCTION    = "execute"
-    CATEGORY    = "PH-CU-S"
+    CATEGORY    = "🎨 PH-CU-S"
     OUTPUT_NODE = True
 
     def _signal_ready(self, filename: str, client_id=""):
         try:
+            from . import server as _phcus_srv
+            cid = _sanitize_client_id(client_id)
+            if not _phcus_srv.has_ps_ws_listeners(cid):
+                return "no_ws_listeners"
             from server import PromptServer
             port = PromptServer.instance.port
-            url  = f"http://127.0.0.1:{port}/phcus/renderdone?filename={filename}&client_id={client_id}"
-            with urllib.request.urlopen(urllib.request.Request(url)) as resp:
+            q_fn = urllib.parse.quote(os.path.basename(filename), safe="")
+            q_cid = urllib.parse.quote(cid, safe="")
+            url  = f"http://127.0.0.1:{port}/phcus/renderdone?filename={q_fn}&client_id={q_cid}"
+            with urllib.request.urlopen(urllib.request.Request(url), timeout=3) as resp:
                 return resp.read().decode()
         except Exception as exc:
             print(f"[PH-CU-S] Signal failed: {exc}")
 
     def execute(self, output_image: torch.Tensor, client_id="",
                 filename_prefix="PF_OUT", prompt=None, extra_pnginfo=None):
+        cid = _sanitize_client_id(client_id)
         height = int(output_image.shape[1])
         width = int(output_image.shape[2])
-        suffix = f"_{client_id}" if client_id else ""
+        suffix = f"_{cid}" if cid else ""
         width_path = EXCHANGE_DIR / f"output_width{suffix}.txt"
         height_path = EXCHANGE_DIR / f"output_height{suffix}.txt"
 
         if width > 0 and height > 0:
             try:
-                width_path.write_text(str(width), encoding="utf-8")
-                height_path.write_text(str(height), encoding="utf-8")
+                _atomic_write_text(width_path, str(width))
+                _atomic_write_text(height_path, str(height))
                 print(f"[PH-CU-S] output_width{suffix}.txt ← {width}")
                 print(f"[PH-CU-S] output_height{suffix}.txt ← {height}")
             except OSError as exc:
@@ -510,7 +598,7 @@ class PHCUSOutput(SaveImage):
         # Controlled dynamically via exchange file (corner_pixels.txt)
         enable_corner_pixels = False
         corner_flag_file = EXCHANGE_DIR / f"corner_pixels{suffix}.txt"
-        if not corner_flag_file.exists() and client_id:
+        if not corner_flag_file.exists() and cid:
             corner_flag_file = EXCHANGE_DIR / "corner_pixels.txt"
 
         if corner_flag_file.exists():
@@ -577,8 +665,7 @@ class PHCUSOutput(SaveImage):
 
         result_path = EXCHANGE_DIR / f"result{suffix}.png"
         try:
-            import shutil
-            shutil.copy2(temp_path, result_path)
+            _atomic_copy2(temp_path, result_path)
             print(f"[PH-CU-S] result{suffix}.png ← {filename} ({width}x{height})")
         except Exception as exc:
             print(f"[PH-CU-S] Cannot copy result to exchange: {exc}")
@@ -624,17 +711,16 @@ class PHCUSOutput(SaveImage):
                 final_file_path = final_out_dir / safe_name
                 log_debug(f"PHCUSOutput.execute: Big batch target file path={final_file_path}")
                 try:
-                    import shutil
-                    shutil.copy2(temp_path, final_file_path)
+                    _atomic_copy2(temp_path, final_file_path)
                     print(f"[PH-CU-S] Big Batch saved: {final_file_path}")
-                    log_debug(f"[PH-CU-S] Big Batch saved: {final_file_path}")
+                    log_debug(f"[PH-CU-S] Big Batch saved: {final_file_path}", cid)
                 except Exception as exc:
                     print(f"[PH-CU-S] Failed to save Big Batch copy: {exc}")
-                    log_debug(f"[PH-CU-S] Failed to save Big Batch copy: {exc}")
+                    log_debug(f"[PH-CU-S] Failed to save Big Batch copy: {exc}", cid)
 
                 last_saved_folder_file = EXCHANGE_DIR / f"last_saved_folder{suffix}.txt"
                 try:
-                    last_saved_folder_file.write_text(str(final_out_dir), encoding="utf-8")
+                    _atomic_write_text(last_saved_folder_file, str(final_out_dir))
                 except Exception:
                     pass
             elif output_mode in ("folder", "all"):
@@ -690,25 +776,28 @@ class PHCUSOutput(SaveImage):
                     final_file_path = final_out_dir / f"{stem}_{counter}.png"
                     counter += 1
 
-                log_debug(f"PHCUSOutput.execute: target file path={final_file_path}")
+                log_debug(f"PHCUSOutput.execute: target file path={final_file_path}", cid)
                 try:
-                    import shutil
-                    shutil.copy2(temp_path, final_file_path)
-                    log_debug(f"[PH-CU-S] Saved copy to disk: {final_file_path}")
+                    _atomic_copy2(temp_path, final_file_path)
+                    log_debug(f"[PH-CU-S] Saved copy to disk: {final_file_path}", cid)
                 except Exception as exc:
-                    log_debug(f"[PH-CU-S] Failed to save copy to disk: {exc}")
+                    log_debug(f"[PH-CU-S] Failed to save copy to disk: {exc}", cid)
             else:
                 # photoshop mode: write the base_out_dir to last_saved_folder file
                 last_saved_folder_file = EXCHANGE_DIR / f"last_saved_folder{suffix}.txt"
                 try:
-                    last_saved_folder_file.write_text(str(base_out_dir), encoding="utf-8")
-                except Exception as exc:
+                    _atomic_write_text(last_saved_folder_file, str(base_out_dir))
+                except Exception:
                     pass
         except Exception as exc:
             print(f"[PH-CU-S] Error in output settings execution: {exc}")
 
-        self._signal_ready(filename, client_id)
+        self._signal_ready(filename, cid)
         return result
+
+    @classmethod
+    def IS_CHANGED(cls, output_image=None, client_id="", **kwargs):
+        return float("NaN")
 
 
 def _gaussian_blur_tensor(t: torch.Tensor, radius: int) -> torch.Tensor:
@@ -805,30 +894,31 @@ class PHCUSInpaintCrop:
         rx = max(0, min(W - rw, int(round(cx - rw / 2.0))))
         ry = max(0, min(H - rh, int(round(cy - rh / 2.0))))
 
-        # Calculate model target size preserving crop aspect ratio
+        # Calculate model target size preserving crop aspect ratio and multiple_of alignment
         aspect = rw / float(rh)
-        mult = int(multiple_of)
+        mult = max(1, int(multiple_of))
+        aligned_target = max(mult, int(round(int(target_size) / mult) * mult))
         if rw >= rh:
-            out_w = int(target_size)
-            out_h = int(round((target_size / aspect) / mult) * mult)
+            out_w = aligned_target
+            out_h = int(round((aligned_target / aspect) / mult) * mult)
         else:
-            out_h = int(target_size)
-            out_w = int(round((target_size * aspect) / mult) * mult)
+            out_h = aligned_target
+            out_w = int(round((aligned_target * aspect) / mult) * mult)
         out_w = max(mult, out_w)
         out_h = max(mult, out_h)
 
         crop_img = image[:, ry:ry+rh, rx:rx+rw, :]
         crop_mask = mask[:, :, ry:ry+rh, rx:rx+rw]
-        sub_mask_clean = crop_mask.clone()
+        sub_mask_clean = crop_mask.detach().cpu().clone()
 
         if mask_blur > 0:
             crop_mask = _gaussian_blur_tensor(crop_mask, int(mask_blur))
 
-        crop_img_out = F.interpolate(crop_img.permute(0, 3, 1, 2), size=(out_h, out_w), mode="bilinear", align_corners=False).permute(0, 2, 3, 1)
-        crop_mask_out = F.interpolate(crop_mask, size=(out_h, out_w), mode="bilinear", align_corners=False).squeeze(1)
+        crop_img_out = F.interpolate(crop_img.permute(0, 3, 1, 2), size=(out_h, out_w), mode="bilinear", align_corners=False, antialias=True).permute(0, 2, 3, 1)
+        crop_mask_out = F.interpolate(crop_mask, size=(out_h, out_w), mode="bilinear", align_corners=False, antialias=True).squeeze(1)
 
         crop_info = {
-            "orig_image": image,
+            "orig_image": image.detach().cpu(),
             "sub_mask": sub_mask_clean,
             "rx": rx, "ry": ry, "rw": rw, "rh": rh,
             "orig_w": W, "orig_h": H,
@@ -902,7 +992,8 @@ class PHCUSInpaintStitch:
             image.permute(0, 3, 1, 2),
             size=(rh, rw),
             mode="bilinear",
-            align_corners=False
+            align_corners=False,
+            antialias=True
         ).permute(0, 2, 3, 1)
         bm = str(blend_mode).lower().replace(" ", "_")
 
@@ -913,19 +1004,31 @@ class PHCUSInpaintStitch:
                 alpha_patch = _gaussian_blur_tensor(alpha_patch, s)
         else:
             sub_mask = crop_info["sub_mask"].to(dev)
+            core_mask = (sub_mask > 0.5).float()
             if s > 0:
-                blurred = _gaussian_blur_tensor(sub_mask, s)
-                alpha_patch = torch.where(sub_mask > 0.5, torch.ones_like(blurred), blurred)
+                r = max(1, (s + 1) // 2)
+                dilated = F.max_pool2d(core_mask, kernel_size=2 * r + 1, stride=1, padding=r)
+                alpha_patch = torch.clamp(_gaussian_blur_tensor(dilated, r), 0.0, 1.0)
             else:
-                alpha_patch = (sub_mask > 0.5).float()
+                alpha_patch = core_mask
 
         alpha_4d = alpha_patch.permute(0, 2, 3, 1)
-        result = orig_image.clone()
+        batch_out = inpaint_back.shape[0]
+        if orig_image.shape[0] == 1 and batch_out > 1:
+            result = orig_image.expand(batch_out, -1, -1, -1).clone()
+        else:
+            result = orig_image.clone()
         orig_patch = result[:, ry:ry+rh, rx:rx+rw, :]
 
         if has_alpha:
-            result[:, ry:ry+rh, rx:rx+rw, :3] = inpaint_back[..., :3] * alpha_4d + orig_patch[..., :3] * (1.0 - alpha_4d)
-            result[:, ry:ry+rh, rx:rx+rw, 3:4] = inpaint_back[..., 3:4] * alpha_4d + orig_patch[..., 3:4] * (1.0 - alpha_4d)
+            fg_rgb = inpaint_back[..., :3]
+            fg_a   = inpaint_back[..., 3:4]
+            bg_rgb = orig_patch[..., :3]
+            bg_a   = orig_patch[..., 3:4]
+            out_a  = fg_a * alpha_4d + bg_a * (1.0 - alpha_4d)
+            out_rgb = (fg_rgb * fg_a * alpha_4d + bg_rgb * bg_a * (1.0 - alpha_4d)) / torch.clamp(out_a, min=1e-6)
+            result[:, ry:ry+rh, rx:rx+rw, :3] = torch.where(out_a > 1e-6, out_rgb, torch.zeros_like(out_rgb))
+            result[:, ry:ry+rh, rx:rx+rw, 3:4] = out_a
         else:
             result[:, ry:ry+rh, rx:rx+rw, :] = inpaint_back * alpha_4d + orig_patch * (1.0 - alpha_4d)
 
@@ -962,12 +1065,14 @@ class PHCUSImageResize:
             return (image, image.shape[2], image.shape[1])
         if image.shape[2] == target_w and image.shape[1] == target_h:
             return (image, target_w, target_h)
-        align_corners = False if mode in ("bilinear", "bicubic") else None
+        use_aa = mode in ("bilinear", "bicubic")
+        align_corners = False if use_aa else None
         resized = F.interpolate(
             image.permute(0, 3, 1, 2),
             size=(target_h, target_w),
             mode=mode,
-            align_corners=align_corners
+            align_corners=align_corners,
+            antialias=use_aa
         ).permute(0, 2, 3, 1)
         return (resized, target_w, target_h)
 
@@ -1001,7 +1106,6 @@ class PHCUSPromptEnhancer:
                 "prompt": ("STRING", {"forceInput": True, "tooltip": "Input prompt from PHCUSInput"}),
             },
             "optional": {
-                "client_id": ("STRING", {"default": "", "tooltip": "Client ID for multi-client routing"}),
                 "system_instruction": ("STRING", {
                     "multiline": True,
                     "default": DEFAULT_QWEN_PROMPT_FORMULA,
@@ -1010,6 +1114,7 @@ class PHCUSPromptEnhancer:
                 "max_length": ("INT", {"default": 512, "min": 64, "max": 2048, "step": 16}),
                 "temperature": ("FLOAT", {"default": 0.3, "min": 0.0, "max": 2.0, "step": 0.05}),
                 "seed": ("INT", {"default": 1, "min": 0, "max": 0xffffffffffffffff}),
+                "client_id": ("STRING", {"default": "", "tooltip": "Client ID for multi-client routing"}),
             }
         }
 
@@ -1018,7 +1123,8 @@ class PHCUSPromptEnhancer:
     FUNCTION = "enhance"
     CATEGORY = "🎨 PH-CU-S"
 
-    def enhance(self, clip, prompt, client_id="", system_instruction=DEFAULT_QWEN_PROMPT_FORMULA, max_length=512, temperature=0.3, seed=1):
+    def enhance(self, clip, prompt, system_instruction=DEFAULT_QWEN_PROMPT_FORMULA, max_length=512, temperature=0.3, seed=1, client_id=""):
+        cid = _sanitize_client_id(client_id)
         if not prompt or not str(prompt).strip():
             return ("",)
 
@@ -1054,23 +1160,27 @@ class PHCUSPromptEnhancer:
 
             # Write enhanced prompt to exchange folder for PH-CU-S history logging
             try:
-                suffix = f"_{client_id.strip()}" if client_id and client_id.strip() else ""
+                suffix = f"_{cid}" if cid else ""
                 dest = EXCHANGE_DIR / f"enhanced_prompt{suffix}.txt"
-                dest.write_text(out, encoding="utf-8")
+                _atomic_write_text(dest, out)
                 if suffix:
                     try:
-                        (EXCHANGE_DIR / "enhanced_prompt.txt").write_text(out, encoding="utf-8")
+                        _atomic_write_text(EXCHANGE_DIR / "enhanced_prompt.txt", out)
                     except Exception:
                         pass
                 print(f"[PH-CU-S] enhanced_prompt{suffix}.txt ← {out[:60]}...")
             except Exception as exc:
-                log_debug(f"PHCUSPromptEnhancer cannot write enhanced_prompt.txt: {exc}")
+                log_debug(f"PHCUSPromptEnhancer cannot write enhanced_prompt.txt: {exc}", cid)
 
-            log_debug(f"PHCUSPromptEnhancer: enhanced prompt to {len(out)} chars")
+            log_debug(f"PHCUSPromptEnhancer: enhanced prompt to {len(out)} chars", cid)
             return (out,)
         except Exception as e:
-            log_debug(f"PHCUSPromptEnhancer fallback to raw prompt: {e}")
+            log_debug(f"PHCUSPromptEnhancer fallback to raw prompt: {e}", cid)
             return (user_text,)
+
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        return float("NaN")
 
 
 class PHCUSParam:
@@ -1090,10 +1200,10 @@ class PHCUSParam:
             },
         }
 
-    RETURN_TYPES = ("*",)
+    RETURN_TYPES = (ANY_TYPE,)
     RETURN_NAMES = ("Value",)
     FUNCTION = "execute"
-    CATEGORY = "PH-CU-S"
+    CATEGORY = "🎨 PH-CU-S"
 
     def execute(self, key: str, default_value: str = "", value_type: str = "auto", params_json: str = "", client_id: str = ""):
         data = {}

@@ -23,7 +23,7 @@ from nodes import SaveImage
 PLUGIN_ROOT  = Path(os.path.dirname(os.path.abspath(__file__)))
 EXCHANGE_DIR = PLUGIN_ROOT / "exchange"
 
-__version__ = "3.66.04"
+__version__ = "4.00.00"
 print(f"[PH-CU-S] Custom node version {__version__} loaded.")
 
 
@@ -1239,24 +1239,210 @@ class PHCUSParam:
         return float("NaN")
 
 
+class PHCUSIdeogramZonePrompt:
+    """Builds an Ideogram 4.6 structured compositional JSON prompt from Photoshop selection bbox/zones."""
+
+    _QUOTED_RE = re.compile(r'"([^"\n]{1,160})"|«([^»\n]{1,160})»|“([^”\n]{1,160})”|(?<!\w)\'([^\'\n]{1,160})\'(?!\w)')
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"default": "", "forceInput": True}),
+                "zone_type": (["auto", "text", "obj"], {"default": "auto"}),
+                "background_hint": (
+                    "STRING",
+                    {
+                        "default": "Keep the rest of the image, lighting, and surrounding details identical to the reference image.",
+                        "multiline": True,
+                    },
+                ),
+            },
+            "optional": {
+                "mask": ("MASK",),
+                "params_json": ("STRING", {"default": "", "forceInput": True}),
+                "client_id": ("STRING", {"default": ""}),
+                "high_level_description": ("STRING", {"default": "", "multiline": True}),
+            },
+        }
+
+    RETURN_TYPES = ("STRING", "STRING")
+    RETURN_NAMES = ("caption", "bbox_info")
+    FUNCTION = "execute"
+    CATEGORY = "🎨 PH-CU-S"
+
+    @staticmethod
+    def _clamp_bbox(bb):
+        if not isinstance(bb, (list, tuple)) or len(bb) != 4:
+            return None
+        try:
+            y0, x0, y1, x1 = [int(round(float(v))) for v in bb]
+        except (TypeError, ValueError):
+            return None
+        y0 = max(0, min(1000, y0))
+        x0 = max(0, min(1000, x0))
+        y1 = max(0, min(1000, y1))
+        x1 = max(0, min(1000, x1))
+        if y0 > y1:
+            y0, y1 = y1, y0
+        if x0 > x1:
+            x0, x1 = x1, x0
+        if y1 <= y0 or x1 <= x0:
+            return None
+        return [y0, x0, y1, x1]
+
+    @staticmethod
+    def _bbox_from_mask(mask):
+        if mask is None:
+            return None
+        m = mask[0] if mask.dim() == 3 else mask
+        if m.dim() != 2:
+            return None
+        h, w = int(m.shape[0]), int(m.shape[1])
+        if h <= 0 or w <= 0:
+            return None
+        nz = (m > 0.1).nonzero(as_tuple=False)
+        if nz.numel() == 0:
+            return None
+        y0 = int(round(nz[:, 0].min().item() / h * 1000))
+        y1 = int(round((nz[:, 0].max().item() + 1) / h * 1000))
+        x0 = int(round(nz[:, 1].min().item() / w * 1000))
+        x1 = int(round((nz[:, 1].max().item() + 1) / w * 1000))
+        return PHCUSIdeogramZonePrompt._clamp_bbox([y0, x0, y1, x1])
+
+    @classmethod
+    def _extract_quoted_text(cls, text: str) -> str:
+        if not text:
+            return ""
+        m = cls._QUOTED_RE.search(text)
+        if not m:
+            return ""
+        for g in m.groups():
+            if g:
+                return g.strip()
+        return ""
+
+    def execute(
+        self,
+        prompt: str = "",
+        zone_type: str = "auto",
+        background_hint: str = "",
+        mask=None,
+        params_json: str = "",
+        client_id: str = "",
+        high_level_description: str = "",
+    ):
+        user_prompt = (prompt or "").strip()
+
+        # Pass through if user already supplied a raw Ideogram JSON caption
+        if user_prompt.startswith("{"):
+            try:
+                parsed_user = json.loads(user_prompt)
+                if isinstance(parsed_user, dict) and (
+                    "compositional_deconstruction" in parsed_user or "instruction_caption" in parsed_user
+                ):
+                    return (user_prompt, "passthrough-json")
+            except Exception:
+                pass
+
+        data = {}
+        if params_json and params_json.strip():
+            try:
+                parsed = json.loads(params_json)
+                if isinstance(parsed, dict):
+                    data = parsed
+            except Exception:
+                data = {}
+        if not data:
+            data, _ = _read_exchange_params(client_id)
+
+        raw_zones = data.get("zones") if isinstance(data.get("zones"), list) else []
+        zones = []
+        for z in raw_zones:
+            if not isinstance(z, dict):
+                continue
+            bb = self._clamp_bbox(z.get("bbox"))
+            if bb is None:
+                continue
+            z_prompt = str(z.get("prompt") or user_prompt).strip()
+            z_type = str(z.get("type") or zone_type or "auto").strip().lower()
+            z_text = str(z.get("text") or "").strip()
+            z_pal = [str(c).upper() for c in (z.get("color_palette") or []) if c][:5]
+            zones.append({"bbox": bb, "prompt": z_prompt, "type": z_type, "text": z_text, "palette": z_pal})
+
+        if not zones:
+            mask_bb = self._bbox_from_mask(mask)
+            if mask_bb is not None:
+                zones.append({"bbox": mask_bb, "prompt": user_prompt, "type": zone_type, "text": "", "palette": []})
+
+        if not zones:
+            log_debug("PHCUSIdeogramZonePrompt: no zones/mask, passing raw prompt", client_id)
+            return (user_prompt, "no-mask")
+
+        elements = []
+        info_parts = []
+        for z in zones:
+            z_prompt = z["prompt"] or user_prompt
+            quoted = z["text"] or self._extract_quoted_text(z_prompt)
+            if z["type"] in ("text", "obj"):
+                etype = z["type"]
+            else:
+                etype = "text" if quoted else "obj"
+
+            elem = {"type": etype, "bbox": z["bbox"]}
+            if etype == "text":
+                elem["text"] = quoted or z_prompt
+            elem["desc"] = z_prompt
+            if z["palette"]:
+                elem["color_palette"] = z["palette"]
+            elements.append(elem)
+            info_parts.append(f"{etype}:{z['bbox']}")
+
+        hld = (high_level_description or "").strip()
+        if not hld:
+            hld = f"Edit only the specified region(s) of the reference image: {user_prompt}"
+
+        bg = (background_hint or "").strip() or (
+            "Keep the rest of the image, lighting, and surrounding details identical to the reference image."
+        )
+
+        caption = {
+            "high_level_description": hld,
+            "compositional_deconstruction": {
+                "background": bg,
+                "elements": elements,
+            },
+        }
+        out_json = json.dumps(caption, ensure_ascii=False, separators=(",", ":"))
+        info_str = " | ".join(info_parts)
+        log_debug(f"PHCUSIdeogramZonePrompt: {info_str} -> {out_json[:180]}", client_id)
+        return (out_json, info_str)
+
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        return float("NaN")
+
+
 NODE_CLASS_MAPPINGS = {
-    "PHCUSInput":          PHCUSInput,
-    "PHCUSOutput":         PHCUSOutput,
-    "PHCUSSaveSeed":       PHCUSSaveSeed,
-    "PHCUSInpaintCrop":    PHCUSInpaintCrop,
-    "PHCUSInpaintStitch":  PHCUSInpaintStitch,
-    "PHCUSImageResize":    PHCUSImageResize,
-    "PHCUSPromptEnhancer": PHCUSPromptEnhancer,
-    "PHCUSParam":          PHCUSParam,
+    "PHCUSInput":               PHCUSInput,
+    "PHCUSOutput":              PHCUSOutput,
+    "PHCUSSaveSeed":            PHCUSSaveSeed,
+    "PHCUSInpaintCrop":         PHCUSInpaintCrop,
+    "PHCUSInpaintStitch":       PHCUSInpaintStitch,
+    "PHCUSImageResize":         PHCUSImageResize,
+    "PHCUSPromptEnhancer":      PHCUSPromptEnhancer,
+    "PHCUSParam":               PHCUSParam,
+    "PHCUSIdeogramZonePrompt":  PHCUSIdeogramZonePrompt,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "PHCUSInput":          "🎨 PH-CU-S Input",
-    "PHCUSOutput":         "🎨 PH-CU-S Output",
-    "PHCUSSaveSeed":       "🎨 PH-CU-S Save Seed",
-    "PHCUSInpaintCrop":    "🎨 PH-CU-S Inpaint Crop",
-    "PHCUSInpaintStitch":  "🎨 PH-CU-S Inpaint Stitch",
-    "PHCUSImageResize":    "🎨 PH-CU-S Image Resize",
-    "PHCUSPromptEnhancer": "🎨 PH-CU-S Prompt Enhancer",
-    "PHCUSParam":          "🎨 PH-CU-S Param",
+    "PHCUSInput":               "🎨 PH-CU-S Input",
+    "PHCUSOutput":              "🎨 PH-CU-S Output",
+    "PHCUSSaveSeed":            "🎨 PH-CU-S Save Seed",
+    "PHCUSInpaintCrop":         "🎨 PH-CU-S Inpaint Crop",
+    "PHCUSInpaintStitch":       "🎨 PH-CU-S Inpaint Stitch",
+    "PHCUSImageResize":         "🎨 PH-CU-S Image Resize",
+    "PHCUSPromptEnhancer":      "🎨 PH-CU-S Prompt Enhancer",
+    "PHCUSParam":               "🎨 PH-CU-S Param",
+    "PHCUSIdeogramZonePrompt":  "🎨 PH-CU-S Ideogram Zone Prompt",
 }

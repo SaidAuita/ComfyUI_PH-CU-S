@@ -23,7 +23,7 @@ from nodes import SaveImage
 PLUGIN_ROOT  = Path(os.path.dirname(os.path.abspath(__file__)))
 EXCHANGE_DIR = PLUGIN_ROOT / "exchange"
 
-__version__ = "4.00.00"
+__version__ = "4.00.01"
 print(f"[PH-CU-S] Custom node version {__version__} loaded.")
 
 
